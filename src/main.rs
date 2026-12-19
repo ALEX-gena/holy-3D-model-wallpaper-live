@@ -1,3 +1,4 @@
+mod act;
 mod anim;
 mod body;
 mod config;

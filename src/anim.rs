@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
+use crate::act::Act;
 use crate::config::Config;
 use crate::gfx::Cam;
 use crate::pmx;
@@ -38,7 +39,7 @@ fn jolt(t: f32, rise: f32, fall: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Reaction {
+pub enum Reaction {
     // startled: shoulders jump, body pulls back, arms fly up
     Flinch,
     // embarrassed: hunches, ducks the head and turns it away
@@ -48,7 +49,9 @@ enum Reaction {
 }
 
 impl Reaction {
-    fn parse(s: &str) -> Option<Reaction> {
+    pub const NAMES: [&str; 3] = ["flinch", "shrink", "bounce"];
+
+    pub fn parse(s: &str) -> Option<Reaction> {
         match s {
             "flinch" => Some(Reaction::Flinch),
             "shrink" => Some(Reaction::Shrink),
@@ -63,8 +66,10 @@ pub struct Anim {
     skel: Skeleton,
     poses: HashMap<String, Pose>,
     faces: HashMap<String, Vec<f32>>,
+    morphs: Vec<String>,
     face_from: Vec<f32>,
     face_to: Vec<f32>,
+    face_start: Instant,
     blink: Option<usize>,
     micro: [Option<usize>; 3],
     accents: HashMap<String, (Vec<f32>, f32)>,
@@ -118,6 +123,7 @@ pub struct Anim {
     settle: Cell<[f32; 3]>,
     reactions: HashMap<String, Reaction>,
     reaction: Option<Reaction>,
+    react_at: Instant,
     fidgets: HashMap<String, f32>,
     fidget: f32,
     // which way a shy turn goes, -1 or 1
@@ -280,8 +286,10 @@ impl Anim {
             accents,
             accent: (Vec::new(), 1.0),
             faces,
+            morphs: morphs.iter().map(|m| m.name.clone()).collect(),
             face_from: face.clone(),
             face_to: face,
+            face_start: ago,
             spine: skel.find("上半身"),
             spine2: skel.find("上半身2"),
             hips: skel.find("下半身"),
@@ -321,6 +329,7 @@ impl Anim {
             settle: Cell::new(DEFAULT_SETTLE),
             reactions,
             reaction: None,
+            react_at: ago,
             fidgets,
             fidget: 0.0,
             side: 1.0,
@@ -371,11 +380,55 @@ impl Anim {
         let now = Instant::now();
         self.start = now;
         self.kick = now;
+        self.face_start = now;
+        self.react_at = now;
         self.settle.set(self.settles.get(name).copied().unwrap_or(DEFAULT_SETTLE));
         self.reaction = self.reactions.get(name).copied();
         self.fidget = self.fidgets.get(name).copied().unwrap_or(0.0);
         self.side = if self.rand() < 0.5 { -1.0 } else { 1.0 };
         self.cam_goal.set(self.cams.get(name).copied().unwrap_or_default());
+    }
+
+    // everything of an act except its pose, which has to be current already; the next pose change undoes it
+    pub fn act(&mut self, a: &Act, pose: &str) {
+        let now = Instant::now();
+        if let Some(face) = &a.face {
+            self.face_from = self.face_at(now);
+            self.face_start = now;
+            if let Some(f) = self.faces.get(pose) {
+                self.face_to.clone_from(f);
+            }
+            for (name, w) in face {
+                if let Some(i) = self.morphs.iter().position(|m| m == name) {
+                    self.face_to[i] = *w;
+                }
+            }
+        }
+        if let Some(r) = a.reaction.as_deref().and_then(Reaction::parse) {
+            self.reaction = Some(r);
+            self.react_at = now;
+        }
+        if a.spin {
+            self.spin(1.0);
+        }
+        if let Some(f) = &a.cam {
+            let mut c = self.cam_goal.get();
+            c.zoom = f.zoom.unwrap_or(c.zoom);
+            c.x = f.x.unwrap_or(c.x);
+            c.y = f.y.unwrap_or(c.y);
+            c.yaw = f.yaw.map_or(c.yaw, f32::to_radians);
+            c.pitch = f.pitch.map_or(c.pitch, f32::to_radians);
+            self.cam_goal.set(c);
+            // the random framing of the last pose change would shift the one asked for
+            self.hold.set((now, [0.0; 3]));
+        }
+        if let Some(s) = &a.shot {
+            self.play(s);
+        }
+        if let Some([x, y]) = a.look {
+            self.stare_until.set(None);
+            self.look_at(x, y);
+        }
     }
 
     pub fn pose(&self, now: Instant) -> Pose {
@@ -397,14 +450,15 @@ impl Anim {
     // the face is set before the head has turned, so the reaction reads first and the body follows
     fn face_at(&self, now: Instant) -> Vec<f32> {
         let lead = (self.duration.get() * 0.5).clamp(0.22, 0.4);
-        let p = ((now - self.start).as_secs_f32() / lead).clamp(0.0, 1.0);
+        let p = ((now - self.face_start).as_secs_f32() / lead).clamp(0.0, 1.0);
         let e = 1.0 - (1.0 - p).powi(3);
         self.face_from.iter().zip(&self.face_to).map(|(a, b)| a + (b - a) * e).collect()
     }
 
     // body reaction as the pose starts and restless movement while it holds, added over the eased pose;
-    // k is the time since the pose started, t the time since launch. Returns how far the feet leave the floor.
-    fn react(&self, pose: &mut Pose, k: f32, t: f32) -> f32 {
+    // r is the time since the reaction started, k since the pose started, t since launch.
+    // Returns how far the feet leave the floor.
+    fn react(&self, pose: &mut Pose, r: f32, k: f32, t: f32) -> f32 {
         let add = |pose: &mut Pose, bone: Option<usize>, d: [f32; 3]| {
             if let Some(i) = bone {
                 pose.rot[i] *= euler(d);
@@ -417,7 +471,7 @@ impl Anim {
         let mut lift = 0.0;
         match self.reaction {
             Some(Reaction::Flinch) => {
-                let e = jolt(k, 0.1, 0.7);
+                let e = jolt(r, 0.1, 0.7);
                 shrug(pose, 18.0 * e);
                 add(pose, self.spine, [-8.0 * e, 0.0, 0.0]);
                 add(pose, self.spine2, [-4.0 * e, 0.0, 0.0]);
@@ -430,7 +484,7 @@ impl Anim {
                 }
             }
             Some(Reaction::Shrink) => {
-                let e = jolt(k, 0.2, 1.4);
+                let e = jolt(r, 0.2, 1.4);
                 shrug(pose, 10.0 * e);
                 add(pose, self.spine, [5.0 * e, 0.0, 0.0]);
                 add(pose, self.neck, [-3.0 * e, 4.0 * self.side * e, 0.0]);
@@ -441,8 +495,8 @@ impl Anim {
             }
             Some(Reaction::Bounce) => {
                 // a quick dip, then two hops with the second smaller
-                let dip = (PI_F * (k / 0.15).min(1.0)).sin();
-                let h = k - 0.12;
+                let dip = (PI_F * (r / 0.15).min(1.0)).sin();
+                let h = r - 0.12;
                 let hop = if (0.0..0.8).contains(&h) { (PI_F * h / 0.4).sin().abs() * (1.0 - h / 0.8) } else { 0.0 };
                 shrug(pose, 7.0 * hop);
                 add(pose, self.head, [0.0, 0.0, 5.0 * (PI_F * h.max(0.0) / 0.4).sin() * (1.0 - (h.max(0.0) / 0.8).min(1.0))]);
@@ -554,7 +608,8 @@ impl Anim {
         let st = self.settle.get();
         add(&mut pose, self.head, [st[0] * nod, 0.0, st[1] * nod]);
         add(&mut pose, self.spine, [st[2] * nod, 0.0, 0.0]);
-        let lift = self.react(&mut pose, k, t);
+        let r = (now - self.react_at).as_secs_f32();
+        let lift = self.react(&mut pose, r, k, t);
         // a small wind-up and dip, one full turn, then the pose settles; the head leads the body
         let (since, dir) = self.spin.get();
         let sk = (now - since).as_secs_f32();
@@ -598,7 +653,7 @@ impl Anim {
         self.points.set(pts);
         self.skel.skin(&g, out);
         // only a pose change needs the full frame rate; blinking, looking around and swaying hair look fine slower
-        (now - self.start).as_secs_f32() < self.duration.get() * 1.2 + 0.5 || k < KICK_LEN || sk < SPIN_LEN + 0.5 || self.cam_busy.get() || now < self.shot_end.get()
+        (now - self.start).as_secs_f32() < self.duration.get() * 1.2 + 0.5 || k < KICK_LEN || r < KICK_LEN || (now - self.face_start).as_secs_f32() < 0.5 || sk < SPIN_LEN + 0.5 || self.cam_busy.get() || now < self.shot_end.get()
     }
 
     // head, wrists and shoulders in model space, as of the last frame
@@ -839,4 +894,70 @@ impl Anim {
         self.poses.contains_key(name)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn anim() -> Anim {
+        let cfg: Config = toml::from_str(
+            r#"
+            model = ""
+            default = "idle"
+            [poses.idle.face]
+            "smile" = 0.3
+            [poses.think.face]
+            "frown" = 0.5
+            [poses.think.cam]
+            zoom = 1.1
+            yaw = 20
+            "#,
+        )
+        .unwrap();
+        let bone = pmx::Bone { name: "頭".into(), pos: [0.0; 3], parent: -1, layer: 0, flags: 0, inherit: None, ik: None };
+        let morphs = ["smile", "frown"].map(|n| pmx::Morph { name: n.into(), kind: pmx::MorphKind::Vertex(Vec::new()) });
+        Anim::new(&[bone], &morphs, &cfg)
+    }
+
+    fn go(a: &mut Anim, name: &str) {
+        let cur = a.current(Instant::now());
+        a.go(name, &cur);
+    }
+
+    #[test]
+    fn act_face_lies_over_the_pose_until_the_next_one() {
+        let mut a = anim();
+        let later = || Instant::now() + Duration::from_secs(5);
+        a.act(&serde_json::from_str(r#"{"face":{"frown":0.8}}"#).unwrap(), "idle");
+        assert_eq!(a.face_at(a.face_start), [0.3, 0.0]);
+        assert_eq!(a.face_at(later()), [0.3, 0.8]);
+        go(&mut a, "idle");
+        assert_eq!(a.face_at(later()), [0.3, 0.0]);
+    }
+
+    #[test]
+    fn act_cam_keeps_what_it_leaves_out() {
+        let mut a = anim();
+        go(&mut a, "think");
+        a.act(&serde_json::from_str(r#"{"cam":{"zoom":1.5}}"#).unwrap(), "think");
+        let c = a.cam_goal.get();
+        assert_eq!((c.zoom, c.yaw), (1.5, 20f32.to_radians()));
+        a.act(&serde_json::from_str(r#"{"cam":{"yaw":30}}"#).unwrap(), "think");
+        let c = a.cam_goal.get();
+        assert_eq!((c.zoom, c.yaw), (1.5, 30f32.to_radians()));
+        go(&mut a, "idle");
+        assert_eq!(a.cam_goal.get().zoom, 1.0);
+    }
+
+    #[test]
+    fn act_reaction_runs_without_a_pose_change() {
+        let mut a = anim();
+        a.act(&serde_json::from_str(r#"{"reaction":"flinch"}"#).unwrap(), "idle");
+        assert!(a.update(Instant::now(), &mut Vec::new()));
+        assert!(!a.update(Instant::now() + Duration::from_secs(10), &mut Vec::new()));
+        go(&mut a, "idle");
+        assert!(a.reaction.is_none());
+    }
 }
