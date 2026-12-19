@@ -91,7 +91,8 @@ struct App {
     hold: String,
     shared: Arc<dbus::Shared>,
     acting: Option<Acting>,
-    guest: Option<guest::Guest>,
+    guest: Option<guest::Watch>,
+    still_for: Option<guest::Watch>,
     special_at: Instant,
     special_last: String,
     recent: Vec<String>,
@@ -167,7 +168,7 @@ fn main() -> Result<()> {
 
     // "guest <program> window" waits for the program before it shows anything
     let guest = match args.first().map(String::as_str) {
-        Some("guest") => Some(guest::Guest::wait(args.get(1).context("usage: guest <program> [window]")?)?),
+        Some("guest") => Some(guest::Watch::wait(args.get(1).context("usage: guest <program> [window]")?)?),
         _ => None,
     };
     let mode = args.get(if guest.is_some() { 2 } else { 0 }).map(String::as_str);
@@ -230,6 +231,7 @@ fn main() -> Result<()> {
     let catalog = act::Catalog::new(anim.pose_names(), &model.morphs);
     let shared = Arc::new(dbus::Shared::default());
     shared.input.store(dbus::unix_now(), Ordering::Relaxed);
+    let still_for = cfg.still_for.as_deref().map(guest::Watch::new);
     let mut app = App {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -246,6 +248,7 @@ fn main() -> Result<()> {
         shared: shared.clone(),
         acting: None,
         guest,
+        still_for,
         special_at: Instant::now(),
         special_last: String::new(),
         recent: Vec::new(),
@@ -950,9 +953,10 @@ impl App {
 
     fn tick(&mut self) -> Duration {
         // the plugin starts the renderer again, which then waits for the next time
-        if self.guest.as_mut().is_some_and(|g| g.gone(Instant::now())) {
+        if self.guest.as_mut().is_some_and(|g| !g.open(Instant::now())) {
             self.exit = true;
         }
+        self.anim.still = self.still_for.as_mut().is_some_and(|c| c.open(Instant::now()));
         self.reload_settings();
         if self.acting.as_ref().is_some_and(|s| Instant::now() >= s.until) {
             self.end_act();

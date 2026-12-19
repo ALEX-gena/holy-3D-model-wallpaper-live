@@ -2,6 +2,8 @@ model = "models/asteria/GirlsFrontline AsteriaDefault.pmx"
 transition = 0.5
 # pose changes always play at 60 fps, this is the rate in between
 fps = 15
+# the camera rests while this program is open in a terminal
+# still_for = "nvim"
 # after this many seconds without input the frame rate drops to sleep_fps
 sleep_after = 120
 sleep_fps = 5

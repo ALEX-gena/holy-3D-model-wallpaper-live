@@ -106,6 +106,8 @@ pub struct Anim {
     cam_at: Cell<Instant>,
     cam_busy: Cell<bool>,
     pub fixed_cam: bool,
+    // the camera eases back to the plain view and stays there
+    pub still: bool,
     shots: HashMap<String, Vec<Kind>>,
     shot: Cell<Option<(Instant, Kind, f32)>>,
     shot_prev: Cell<(Instant, [f32; 7])>,
@@ -313,6 +315,7 @@ impl Anim {
             cam_at: Cell::new(ago),
             cam_busy: Cell::new(false),
             fixed_cam: false,
+            still: false,
             shots,
             shot: Cell::new(None),
             shot_prev: Cell::new((ago, [0.0; 7])),
@@ -721,6 +724,9 @@ impl Anim {
     }
 
     fn start_shot(&self, kind: Kind, now: Instant) {
+        if self.still {
+            return;
+        }
         let prev = self.shot_offset(now);
         self.shot_prev.set((now, prev));
         let d = if self.rand() < 0.5 { -1.0 } else { 1.0 };
@@ -809,9 +815,9 @@ impl Anim {
             return Cam::default();
         }
         let dt = (now - self.cam_at.replace(now)).as_secs_f32().clamp(0.0, 0.1);
-        let mut g = self.cam_goal.get();
+        let mut g = if self.still { Cam::default() } else { self.cam_goal.get() };
         let (until, h) = self.hold.get();
-        if now < until {
+        if now < until && !self.still {
             g.yaw += h[0];
             g.pitch += h[1];
             g.zoom *= 1.0 + h[2];
@@ -846,7 +852,7 @@ impl Anim {
         c.zoom *= o[6].exp();
         let (since, _) = self.spin.get();
         let land = ((now - since).as_secs_f32() - SPIN_LEN) / 0.7;
-        if (0.0..1.0).contains(&land) {
+        if (0.0..1.0).contains(&land) && !self.still {
             c.zoom *= 1.0 + 0.05 * (PI_F * sm_fade(land)).sin();
         }
         c
@@ -949,6 +955,22 @@ mod tests {
         assert_eq!((c.zoom, c.yaw), (1.5, 30f32.to_radians()));
         go(&mut a, "idle");
         assert_eq!(a.cam_goal.get().zoom, 1.0);
+    }
+
+    #[test]
+    fn the_camera_rests_while_still() {
+        let mut a = anim();
+        a.still = true;
+        go(&mut a, "think");
+        a.cue("think");
+        a.act(&serde_json::from_str(r#"{"shot":"orbit","spin":true,"cam":{"zoom":2}}"#).unwrap(), "think");
+        for i in 0..90 {
+            let c = a.camera(Instant::now() + Duration::from_millis(i * 33));
+            assert_eq!([c.zoom, c.x, c.y, c.roll, c.yaw, c.pitch, c.rise], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        a.still = false;
+        a.camera(Instant::now() + Duration::from_secs(4));
+        assert!(a.camera(Instant::now() + Duration::from_secs(5)).zoom > 1.0);
     }
 
     #[test]

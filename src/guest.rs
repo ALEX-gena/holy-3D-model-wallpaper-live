@@ -6,42 +6,39 @@ use anyhow::{Result, ensure};
 
 const EVERY: Duration = Duration::from_secs(3);
 
-// Shows the model only while a program is open in a terminal, for themes that do without her otherwise.
-pub struct Guest {
+// Tells whether a program is open in a terminal, looking only every few seconds.
+pub struct Watch {
     name: String,
-    pid: u32,
+    pid: Option<u32>,
     next: Instant,
 }
 
-impl Guest {
-    // returns once the program runs; nothing is loaded or drawn until then
-    pub fn wait(name: &str) -> Result<Guest> {
+impl Watch {
+    pub fn new(name: &str) -> Watch {
+        Watch { name: name.into(), pid: None, next: Instant::now() }
+    }
+
+    // For themes that do without the model otherwise: returns once the program runs,
+    // and nothing is loaded or drawn until then.
+    pub fn wait(name: &str) -> Result<Watch> {
         let socket = socket();
-        loop {
-            if let Some(pid) = find(name) {
-                return Ok(Guest { name: name.into(), pid, next: Instant::now() + EVERY });
-            }
+        let mut w = Watch::new(name);
+        while !w.open(Instant::now()) {
             // the desktop that started this is gone
             ensure!(socket.as_ref().is_none_or(|s| s.exists()), "compositor closed");
             sleep(EVERY);
         }
+        Ok(w)
     }
 
-    pub fn gone(&mut self, now: Instant) -> bool {
-        if now < self.next {
-            return false;
-        }
-        self.next = now + EVERY;
-        if runs(self.pid, &self.name) {
-            return false;
-        }
-        match find(&self.name) {
-            Some(pid) => {
-                self.pid = pid;
-                false
+    pub fn open(&mut self, now: Instant) -> bool {
+        if now >= self.next {
+            self.next = now + EVERY;
+            if !self.pid.is_some_and(|p| runs(p, &self.name)) {
+                self.pid = find(&self.name);
             }
-            None => true,
         }
+        self.pid.is_some()
     }
 }
 
