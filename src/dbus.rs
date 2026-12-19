@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use anyhow::Result;
@@ -31,11 +31,25 @@ const SCRIPT_NAME: &str = "holy-focus";
 const NAME: &str = "org.holy.Wallpaper";
 const PATH: &str = "/org/holy/Wallpaper";
 
+// what the render loop lets others know
+#[derive(Default)]
+pub struct Shared {
+    // a pose is pinned in the settings app
+    pub held: AtomicBool,
+    pub acting: AtomicBool,
+    pub fullscreen: AtomicBool,
+    // unix time of the last sign of someone at the desk
+    pub input: AtomicU64,
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 struct Service {
     tx: Sender<Event>,
     catalog: Catalog,
-    // a pose is pinned in the settings app
-    held: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 }
 
 #[zbus::interface(name = "org.holy.Wallpaper")]
@@ -69,7 +83,7 @@ impl Service {
 
     fn act(&self, json: String) -> fdo::Result<()> {
         let a = Act::parse(&json, &self.catalog).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        if self.held.load(Ordering::Relaxed) {
+        if self.shared.held.load(Ordering::Relaxed) {
             return Err(fdo::Error::Failed("a pose is held in the settings".into()));
         }
         self.tx.send(Event::Act(a)).map_err(|e| fdo::Error::Failed(e.to_string()))
@@ -79,16 +93,28 @@ impl Service {
         let _ = self.tx.send(Event::Release);
     }
 
+    // idle is the seconds since the cursor moved or a window changed
+    fn status(&self) -> String {
+        let s = &self.shared;
+        serde_json::json!({
+            "held": s.held.load(Ordering::Relaxed),
+            "acting": s.acting.load(Ordering::Relaxed),
+            "fullscreen": s.fullscreen.load(Ordering::Relaxed),
+            "idle": unix_now().saturating_sub(s.input.load(Ordering::Relaxed)),
+        })
+        .to_string()
+    }
+
     fn catalog(&self) -> fdo::Result<String> {
         serde_json::to_string(&self.catalog).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 }
 
-pub fn spawn(tx: Sender<Event>, catalog: Catalog, held: Arc<AtomicBool>) -> Result<()> {
+pub fn spawn(tx: Sender<Event>, catalog: Catalog, shared: Arc<Shared>) -> Result<()> {
     let conn = zbus::block_on(
         zbus::connection::Builder::session()
             .name(NAME)
-            .serve_at(PATH, Service { tx, catalog, held })
+            .serve_at(PATH, Service { tx, catalog, shared })
             .build(),
     )?;
     if let Err(e) = zbus::block_on(load_script(&conn)) {

@@ -16,7 +16,7 @@ mod toon;
 
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -89,7 +89,7 @@ struct App {
     touch_at: Instant,
     play_n: i64,
     hold: String,
-    held: Arc<AtomicBool>,
+    shared: Arc<dbus::Shared>,
     acting: Option<Acting>,
     guest: Option<guest::Guest>,
     special_at: Instant,
@@ -148,6 +148,10 @@ fn main() -> Result<()> {
         }
         Some("release") => {
             dbus::call("Release", None)?;
+            return Ok(());
+        }
+        Some("status") => {
+            println!("{}", dbus::call("Status", None)?.context("empty answer")?);
             return Ok(());
         }
         Some("catalog") => {
@@ -224,7 +228,8 @@ fn main() -> Result<()> {
     let gpu = init_gpu(&conn, &surface, &model, model_path.parent().unwrap(), cfg.msaa, &cfg.toon)?;
 
     let catalog = act::Catalog::new(anim.pose_names(), &model.morphs);
-    let held = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(dbus::Shared::default());
+    shared.input.store(dbus::unix_now(), Ordering::Relaxed);
     let mut app = App {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -238,7 +243,7 @@ fn main() -> Result<()> {
         touch_at: Instant::now() - Duration::from_secs(60),
         play_n: -1,
         hold: String::new(),
-        held: held.clone(),
+        shared: shared.clone(),
         acting: None,
         guest,
         special_at: Instant::now(),
@@ -282,7 +287,7 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    dbus::spawn(tx, catalog, held)?;
+    dbus::spawn(tx, catalog, shared)?;
 
     let handle = event_loop.handle();
     app.timer = Some((handle.clone(), schedule(&handle)?));
@@ -595,6 +600,9 @@ impl Rng {
 impl App {
     fn event(&mut self, e: dbus::Event) {
         self.active_at = Instant::now();
+        if matches!(e, dbus::Event::Focus(_) | dbus::Event::Cursor(..) | dbus::Event::Desktop { .. }) {
+            self.shared.input.store(dbus::unix_now(), Ordering::Relaxed);
+        }
         if self.asleep {
             self.asleep = false;
             if let Some((h, t)) = self.timer.take() {
@@ -916,7 +924,7 @@ impl App {
         if let Some(h) = s.hold {
             if h != self.hold {
                 self.hold = h;
-                self.held.store(!self.hold.is_empty(), Ordering::Relaxed);
+                self.shared.held.store(!self.hold.is_empty(), Ordering::Relaxed);
                 if !self.hold.is_empty() {
                     let name = self.hold.clone();
                     self.play(&name);
@@ -949,6 +957,8 @@ impl App {
         if self.acting.as_ref().is_some_and(|s| Instant::now() >= s.until) {
             self.end_act();
         }
+        self.shared.acting.store(self.acting.is_some(), Ordering::Relaxed);
+        self.shared.fullscreen.store(self.fullscreen, Ordering::Relaxed);
         let idle = Duration::from_secs_f32(1.0 / self.cfg.fps.max(1) as f32);
         if !self.configured {
             return idle;
