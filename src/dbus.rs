@@ -1,7 +1,12 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use anyhow::Result;
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use zbus::fdo;
+
+use crate::act::{Act, Catalog};
 
 pub struct Focus {
     pub class: String,
@@ -16,23 +21,33 @@ pub enum Event {
     Desktop { index: i32, from: i32, count: i32, name: String },
     // visible windows on the current desktop: class and rectangle in screen fractions
     Windows(Vec<(String, [f32; 4])>),
+    Act(Act),
+    Release,
 }
 
 const SCRIPT: &str = include_str!("../kwin/focus.qml");
 const SCRIPT_NAME: &str = "holy-focus";
 
-struct Service(Sender<Event>);
+const NAME: &str = "org.holy.Wallpaper";
+const PATH: &str = "/org/holy/Wallpaper";
+
+struct Service {
+    tx: Sender<Event>,
+    catalog: Catalog,
+    // a pose is pinned in the settings app
+    held: Arc<AtomicBool>,
+}
 
 #[zbus::interface(name = "org.holy.Wallpaper")]
 impl Service {
     fn focus(&self, class: String, title: String, fullscreen: bool) {
-        let _ = self.0.send(Event::Focus(Focus { class, title, fullscreen }));
+        let _ = self.tx.send(Event::Focus(Focus { class, title, fullscreen }));
     }
 
     // the script sends numbers as strings, DBusCall picks the wire type on its own otherwise
     fn cursor(&self, x: String, y: String) {
         if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
-            let _ = self.0.send(Event::Cursor(x / 1000.0, y / 1000.0));
+            let _ = self.tx.send(Event::Cursor(x / 1000.0, y / 1000.0));
         }
     }
 
@@ -44,20 +59,36 @@ impl Service {
             let [x, y, w, h] = v[..] else { return None };
             Some((class.to_string(), [x, y, x + w, y + h]))
         };
-        let _ = self.0.send(Event::Windows(list.lines().filter_map(parse).collect()));
+        let _ = self.tx.send(Event::Windows(list.lines().filter_map(parse).collect()));
     }
 
     fn desktop(&self, index: String, from: String, count: String, name: String) {
         let n = |s: &str| s.parse().unwrap_or(0);
-        let _ = self.0.send(Event::Desktop { index: n(&index), from: n(&from), count: n(&count), name });
+        let _ = self.tx.send(Event::Desktop { index: n(&index), from: n(&from), count: n(&count), name });
+    }
+
+    fn act(&self, json: String) -> fdo::Result<()> {
+        let a = Act::parse(&json, &self.catalog).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        if self.held.load(Ordering::Relaxed) {
+            return Err(fdo::Error::Failed("a pose is held in the settings".into()));
+        }
+        self.tx.send(Event::Act(a)).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    fn release(&self) {
+        let _ = self.tx.send(Event::Release);
+    }
+
+    fn catalog(&self) -> fdo::Result<String> {
+        serde_json::to_string(&self.catalog).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 }
 
-pub fn spawn(tx: Sender<Event>) -> Result<()> {
+pub fn spawn(tx: Sender<Event>, catalog: Catalog, held: Arc<AtomicBool>) -> Result<()> {
     let conn = zbus::block_on(
         zbus::connection::Builder::session()
-            .name("org.holy.Wallpaper")
-            .serve_at("/org/holy/Wallpaper", Service(tx))
+            .name(NAME)
+            .serve_at(PATH, Service { tx, catalog, held })
             .build(),
     )?;
     if let Err(e) = zbus::block_on(load_script(&conn)) {
@@ -69,6 +100,19 @@ pub fn spawn(tx: Sender<Event>) -> Result<()> {
         thread::park();
     });
     Ok(())
+}
+
+// sends one command to the running wallpaper and returns its answer, if it has one
+pub fn call(method: &str, arg: Option<&str>) -> Result<Option<String>> {
+    zbus::block_on(async {
+        let conn = zbus::Connection::session().await?;
+        let proxy = zbus::Proxy::new(&conn, NAME, PATH, NAME).await?;
+        let reply = match arg {
+            Some(a) => proxy.call_method(method, &(a,)).await?,
+            None => proxy.call_method(method, &()).await?,
+        };
+        Ok(reply.body().deserialize().ok())
+    })
 }
 
 // the script lives in the binary and is handed to KWin through a file in the runtime dir

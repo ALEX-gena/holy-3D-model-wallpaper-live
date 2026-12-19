@@ -14,6 +14,8 @@ mod tex;
 mod toon;
 
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -61,6 +63,12 @@ enum Shell {
     Window(Window),
 }
 
+// an act from outside runs until its time is up; windows, desktops and the cursor do not change the pose meanwhile
+struct Acting {
+    until: Instant,
+    look: bool,
+}
+
 struct App {
     registry: RegistryState,
     outputs: OutputState,
@@ -80,6 +88,8 @@ struct App {
     touch_at: Instant,
     play_n: i64,
     hold: String,
+    held: Arc<AtomicBool>,
+    acting: Option<Acting>,
     special_at: Instant,
     special_last: String,
     recent: Vec<String>,
@@ -130,6 +140,18 @@ fn main() -> Result<()> {
             return shot(out, None, 1.0);
         }
         Some("settings") => return settings_app(),
+        Some("act") => {
+            dbus::call("Act", Some(args.get(1).context("usage: act <json>")?))?;
+            return Ok(());
+        }
+        Some("release") => {
+            dbus::call("Release", None)?;
+            return Ok(());
+        }
+        Some("catalog") => {
+            println!("{}", dbus::call("Catalog", None)?.context("empty answer")?);
+            return Ok(());
+        }
         Some("bench") => {
             let n = |i: usize, d: u32| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(d);
             return bench(n(1, 2560), n(2, 1600), n(3, 60));
@@ -192,6 +214,8 @@ fn main() -> Result<()> {
     settings::publish_models(&cfg.model_dirs(), &model_path);
     let gpu = init_gpu(&conn, &surface, &model, model_path.parent().unwrap(), cfg.msaa, &cfg.toon)?;
 
+    let catalog = act::Catalog::new(anim.pose_names(), &model.morphs);
+    let held = Arc::new(AtomicBool::new(false));
     let mut app = App {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -205,6 +229,8 @@ fn main() -> Result<()> {
         touch_at: Instant::now() - Duration::from_secs(60),
         play_n: -1,
         hold: String::new(),
+        held: held.clone(),
+        acting: None,
         special_at: Instant::now(),
         special_last: String::new(),
         recent: Vec::new(),
@@ -246,7 +272,7 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    dbus::spawn(tx)?;
+    dbus::spawn(tx, catalog, held)?;
 
     let handle = event_loop.handle();
     app.timer = Some((handle.clone(), schedule(&handle)?));
@@ -434,9 +460,19 @@ fn shot(out: &str, pose: Option<&str>, secs: f32) -> Result<()> {
         anim.reseed(s);
     }
     let t0 = Instant::now();
+    // ACT takes the same JSON as the act command
+    let act = match std::env::var("ACT") {
+        Ok(v) => Some(act::Act::parse(&v, &act::Catalog::new(anim.pose_names(), &model.morphs))?),
+        Err(_) => None,
+    };
+    let pose = act.as_ref().and_then(|a| a.pose.as_deref()).or(pose);
     if let Some(name) = pose {
         let cur = anim.current(t0);
         anim.go(name, &cur);
+    }
+    if let Some(a) = &act {
+        let first = cfg.default.names().first().map_or("", String::as_str);
+        anim.act(a, pose.unwrap_or(first));
     }
     let mut mats = Vec::new();
     if let Ok(v) = std::env::var("LOOK") {
@@ -561,10 +597,50 @@ impl App {
             dbus::Event::Focus(f) => self.focus(f),
             dbus::Event::Cursor(x, y) => self.cursor(x, y),
             dbus::Event::Desktop { index, from, count, name } => self.desktop(index, from, count, &name),
+            dbus::Event::Act(a) => self.act(a),
+            dbus::Event::Release => self.end_act(),
         }
     }
 
-    fn cursor(&mut self, x: f32, y: f32) {
+    fn act(&mut self, a: act::Act) {
+        if !self.hold.is_empty() {
+            return;
+        }
+        if let Some(name) = &a.pose {
+            let cur = self.anim.current(Instant::now());
+            self.anim.go(name, &cur);
+            if a.shot.is_none() && a.cam.is_none() {
+                self.anim.cue(name);
+            }
+            self.pose_name = name.clone();
+        }
+        self.anim.act(&a, &self.pose_name);
+        let look = a.look.is_some() || self.acting.as_ref().is_some_and(|s| s.look);
+        self.acting = Some(Acting { until: Instant::now() + Duration::from_secs_f32(a.secs()), look });
+    }
+
+    // back to a pose that fits the window in front
+    fn end_act(&mut self) {
+        if self.acting.take().is_none() {
+            return;
+        }
+        self.active_at = Instant::now();
+        let name = if self.hold.is_empty() {
+            let (class, title) = self.window.clone().unwrap_or_default();
+            let (key, names) = self.choices(&class, &title);
+            self.pick(key, &names)
+        } else {
+            None
+        };
+        let name = name.unwrap_or_else(|| self.pose_name.clone());
+        // even the same pose has to start over to drop the face and framing of the act
+        self.pose_name.clear();
+        self.set_pose(name);
+        let (x, y) = self.pointer;
+        self.aim(x, y);
+    }
+
+    fn aim(&mut self, x: f32, y: f32) {
         let (w, h) = self.logical;
         if h == 0 {
             return;
@@ -573,6 +649,17 @@ impl App {
         let [hx, hy] = self.gpu.renderer.project(self.head, aspect);
         let reach = self.cfg.look.reach.max(0.05);
         self.anim.look_at((x - hx) * aspect / reach, (y - hy) / reach);
+    }
+
+    fn cursor(&mut self, x: f32, y: f32) {
+        let (w, h) = self.logical;
+        if h == 0 {
+            return;
+        }
+        let aspect = w as f32 / h as f32;
+        if !self.acting.as_ref().is_some_and(|s| s.look) {
+            self.aim(x, y);
+        }
         self.pointer = (x, y);
         self.cursor_at = Instant::now();
         self.touch(x, y, aspect);
@@ -581,7 +668,7 @@ impl App {
     // stroking: the cursor stays on one part for a moment and keeps moving there
     fn touch(&mut self, x: f32, y: f32, aspect: f32) {
         let t = &self.cfg.touch;
-        if !t.enabled || self.fullscreen || !self.hold.is_empty() {
+        if !t.enabled || self.fullscreen || self.acting.is_some() || !self.hold.is_empty() {
             return;
         }
         let pts = self.anim.points();
@@ -624,20 +711,24 @@ impl App {
         if self.window.as_ref() == Some(&window) {
             return;
         }
-        let (mut key, names) = self.cfg.rule_for(&window.0, &window.1);
-        let mut names = names.to_vec();
-        if let Some((i, z)) = self.zone() {
-            key = 2000 + i;
-            names = z;
-        }
+        let (key, names) = self.choices(&window.0, &window.1);
         self.window = Some(window);
         // switching desktops also activates a window there, which must not override the desktop pose
-        if Instant::now() < self.desktop_until || !self.hold.is_empty() {
+        if Instant::now() < self.desktop_until || self.acting.is_some() || !self.hold.is_empty() {
             return;
         }
         if let Some(name) = self.pick(key, &names) {
             self.set_pose(name);
         }
+    }
+
+    // the poses for a window, unless the cursor is in a zone with its own
+    fn choices(&self, class: &str, title: &str) -> (usize, Vec<String>) {
+        if let Some((i, names)) = self.zone() {
+            return (2000 + i, names);
+        }
+        let (key, names) = self.cfg.rule_for(class, title);
+        (key, names.to_vec())
     }
 
     fn zone(&self) -> Option<(usize, Vec<String>)> {
@@ -654,7 +745,7 @@ impl App {
     }
 
     fn desktop(&mut self, index: i32, from: i32, count: i32, name: &str) {
-        if !self.hold.is_empty() {
+        if self.acting.is_some() || !self.hold.is_empty() {
             return;
         }
         let mut dir = (index - from).signum();
@@ -716,6 +807,7 @@ impl App {
             self.desktop_until = Instant::now() + Duration::from_millis(900);
             self.anim.spin(1.0);
         } else if self.anim.has_pose(name) {
+            self.acting = None;
             self.pose_name.clear();
             self.set_pose(name.to_string());
         }
@@ -814,6 +906,7 @@ impl App {
         if let Some(h) = s.hold {
             if h != self.hold {
                 self.hold = h;
+                self.held.store(!self.hold.is_empty(), Ordering::Relaxed);
                 if !self.hold.is_empty() {
                     let name = self.hold.clone();
                     self.play(&name);
@@ -839,6 +932,9 @@ impl App {
 
     fn tick(&mut self) -> Duration {
         self.reload_settings();
+        if self.acting.as_ref().is_some_and(|s| Instant::now() >= s.until) {
+            self.end_act();
+        }
         let idle = Duration::from_secs_f32(1.0 / self.cfg.fps.max(1) as f32);
         if !self.configured {
             return idle;
