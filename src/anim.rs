@@ -670,6 +670,20 @@ impl Anim {
         v
     }
 
+    // swaps in the poses of another one; gaze, camera and cloth go on undisturbed
+    pub fn take_poses(&mut self, other: Anim) {
+        self.poses = other.poses;
+        self.faces = other.faces;
+        self.accents = other.accents;
+        self.cams = other.cams;
+        self.shots = other.shots;
+        self.settles = other.settles;
+        self.timings = other.timings;
+        self.stares = other.stares;
+        self.reactions = other.reactions;
+        self.fidgets = other.fidgets;
+    }
+
     pub fn set_look_limits(&self, l: crate::config::Look) {
         self.look.set(l);
     }
@@ -971,6 +985,20 @@ mod tests {
         a.still = false;
         a.camera(Instant::now() + Duration::from_secs(4));
         assert!(a.camera(Instant::now() + Duration::from_secs(5)).zoom > 1.0);
+    }
+
+    #[test]
+    fn new_poses_leave_the_gaze_alone() {
+        let mut a = anim();
+        a.look_at(0.5, 0.2);
+        let mut b = anim();
+        b.poses.remove("think");
+        b.faces.insert("idle".into(), vec![0.9, 0.0]);
+        a.take_poses(b);
+        assert!(!a.has_pose("think"));
+        assert_eq!(a.look_target.get(), [0.5, 0.2]);
+        go(&mut a, "idle");
+        assert_eq!(a.face_at(Instant::now() + Duration::from_secs(5)), [0.9, 0.0]);
     }
 
     #[test]

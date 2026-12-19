@@ -73,6 +73,9 @@ pub struct Config {
     pub poses: HashMap<String, PoseDef>,
     // a second file next to this one whose [poses] add to these or take their place
     pub poses_from: Option<String>,
+    // that file was there but could not be read
+    #[serde(skip)]
+    pub poses_missing: bool,
     #[serde(default)]
     pub rules: Vec<Rule>,
     #[serde(default)]
@@ -323,7 +326,10 @@ impl Config {
         if let Some(p) = more.filter(|p| p.exists()) {
             match read_poses(&p) {
                 Ok(more) => cfg.poses.extend(more),
-                Err(e) => eprintln!("{e:#}"),
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    cfg.poses_missing = true;
+                }
             }
         }
         // HOLY_MODEL is for tests and thumbnails; the settings app's choice applies to the real wallpaper only

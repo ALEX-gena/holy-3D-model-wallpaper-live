@@ -664,6 +664,8 @@ impl App {
 
     fn reload_poses(&mut self) {
         match config::Config::load() {
+            // half an edit must not cost her the poses she has
+            Ok(c) if c.poses_missing => return,
             Ok(c) => self.cfg.poses = c.poses,
             Err(e) => {
                 eprintln!("{e:#}");
@@ -671,10 +673,7 @@ impl App {
             }
         }
         let cur = self.anim.current(Instant::now());
-        let mut anim = anim::Anim::new(&self.bones, &self.morphs, &self.cfg);
-        anim.fixed_cam = self.anim.fixed_cam;
-        anim.still = self.anim.still;
-        self.anim = anim;
+        self.anim.take_poses(anim::Anim::new(&self.bones, &self.morphs, &self.cfg));
         if !self.anim.has_pose(&self.pose_name) {
             self.pose_name = self.cfg.default.names().first().cloned().unwrap_or_default();
         }
