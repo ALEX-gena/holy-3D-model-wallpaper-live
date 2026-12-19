@@ -4,6 +4,7 @@ mod body;
 mod config;
 mod dbus;
 mod gfx;
+mod guest;
 mod legs;
 mod phys;
 mod shot;
@@ -90,6 +91,7 @@ struct App {
     hold: String,
     held: Arc<AtomicBool>,
     acting: Option<Acting>,
+    guest: Option<guest::Guest>,
     special_at: Instant,
     special_last: String,
     recent: Vec<String>,
@@ -159,6 +161,13 @@ fn main() -> Result<()> {
         _ => {}
     }
 
+    // "guest <program> window" waits for the program before it shows anything
+    let guest = match args.first().map(String::as_str) {
+        Some("guest") => Some(guest::Guest::wait(args.get(1).context("usage: guest <program> [window]")?)?),
+        _ => None,
+    };
+    let mode = args.get(if guest.is_some() { 2 } else { 0 }).map(String::as_str);
+
     let conn = Connection::connect_to_env().context("no wayland display")?;
     let (globals, queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -167,7 +176,7 @@ fn main() -> Result<()> {
     let wl_surface = compositor.create_surface(&qh);
 
     // "window" runs as an ordinary xdg toplevel, which is how the Plasma plugin hosts it
-    let window_mode = args.first().map(String::as_str) == Some("window");
+    let window_mode = mode == Some("window");
     let (shell, surface, fractional, viewport, clear) = if window_mode {
         let xdg = XdgShell::bind(&globals, &qh).context("xdg shell missing")?;
         let window = xdg.create_window(wl_surface, WindowDecorations::None, &qh);
@@ -231,6 +240,7 @@ fn main() -> Result<()> {
         hold: String::new(),
         held: held.clone(),
         acting: None,
+        guest,
         special_at: Instant::now(),
         special_last: String::new(),
         recent: Vec::new(),
@@ -931,6 +941,10 @@ impl App {
     }
 
     fn tick(&mut self) -> Duration {
+        // the plugin starts the renderer again, which then waits for the next time
+        if self.guest.as_mut().is_some_and(|g| g.gone(Instant::now())) {
+            self.exit = true;
+        }
         self.reload_settings();
         if self.acting.as_ref().is_some_and(|s| Instant::now() >= s.until) {
             self.end_act();
