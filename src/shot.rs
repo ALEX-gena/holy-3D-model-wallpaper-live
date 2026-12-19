@@ -37,6 +37,11 @@ fn window(p: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
 }
 
 impl Kind {
+    pub const NAMES: [&str; 15] = [
+        "arc", "s_curve", "high", "low", "orbit", "spiral_up", "spiral_down", "reveal", "face", "soft", "flash", "hands", "counter",
+        "dolly", "truck",
+    ];
+
     pub fn parse(s: &str) -> Option<Kind> {
         Some(match s {
             "arc" => Kind::Arc,
