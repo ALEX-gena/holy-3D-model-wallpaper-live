@@ -584,6 +584,18 @@ fn shot(out: &str, pose: Option<&str>, secs: f32) -> Result<()> {
     Ok(())
 }
 
+fn tell(run: &[String], part: &'static str) {
+    let [program, args @ ..] = run else { return };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).arg(part).stdin(std::process::Stdio::null());
+    // waited for elsewhere, so drawing goes on and no zombie stays
+    std::thread::spawn(move || {
+        if let Err(e) = cmd.status() {
+            eprintln!("touch: {e}");
+        }
+    });
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -719,6 +731,7 @@ impl App {
             1 => t.hand.clone(),
             _ => t.shoulder.clone(),
         };
+        tell(&t.run, ["head", "hand", "shoulder"][*part]);
         self.touch_at = now;
         self.hover = None;
         if let Some(name) = self.pick(1000 + *part, &names) {

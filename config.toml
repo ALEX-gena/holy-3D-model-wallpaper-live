@@ -983,6 +983,8 @@ cooldown = 8
 head = ["pat"]
 hand = ["hand_shy"]
 shoulder = ["ticklish"]
+# tell a program about it, with head, hand or shoulder as the last argument
+# run = ["notify-send", "touched"]
 
 # where the cursor is when the focus changes picks the pose: the title bar and tabs at the top,
 # the panel edges, or close to her

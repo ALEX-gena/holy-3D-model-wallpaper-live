@@ -190,11 +190,13 @@ pub struct TouchCfg {
     pub head: Vec<String>,
     pub hand: Vec<String>,
     pub shoulder: Vec<String>,
+    // a program to tell about it, called with head, hand or shoulder as the last argument
+    pub run: Vec<String>,
 }
 
 impl Default for TouchCfg {
     fn default() -> Self {
-        TouchCfg { enabled: true, dwell: 0.6, cooldown: 8.0, head: vec!["pat".into()], hand: vec!["hand_shy".into()], shoulder: vec!["ticklish".into()] }
+        TouchCfg { enabled: true, dwell: 0.6, cooldown: 8.0, head: vec!["pat".into()], hand: vec!["hand_shy".into()], shoulder: vec!["ticklish".into()], run: Vec::new() }
     }
 }
 
