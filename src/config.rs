@@ -71,6 +71,8 @@ pub struct Config {
     pub special_gap: f32,
     #[serde(default)]
     pub poses: HashMap<String, PoseDef>,
+    // a second file next to this one whose [poses] add to these or take their place
+    pub poses_from: Option<String>,
     #[serde(default)]
     pub rules: Vec<Rule>,
     #[serde(default)]
@@ -292,6 +294,17 @@ fn default_pose() -> Poses {
     Poses::One("idle".into())
 }
 
+fn read_poses(path: &Path) -> Result<HashMap<String, PoseDef>> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        poses: HashMap<String, PoseDef>,
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let f: File = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(f.poses)
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         let path = std::env::var_os("HOLY_CONFIG")
@@ -305,6 +318,14 @@ impl Config {
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        // HOLY_POSES tries out another file
+        let more = std::env::var_os("HOLY_POSES").map(PathBuf::from).or_else(|| cfg.poses_from.as_ref().map(|p| cfg.dir.join(p)));
+        if let Some(p) = more.filter(|p| p.exists()) {
+            match read_poses(&p) {
+                Ok(more) => cfg.poses.extend(more),
+                Err(e) => eprintln!("{e:#}"),
+            }
+        }
         // HOLY_MODEL is for tests and thumbnails; the settings app's choice applies to the real wallpaper only
         if let Some(m) = std::env::var_os("HOLY_MODEL") {
             cfg.model = m.to_string_lossy().into_owned();
@@ -359,5 +380,23 @@ impl Config {
             (None, Some(p)) => (usize::MAX - 1, p.names()),
             (None, None) => (usize::MAX - 1, &[]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_poses_come_from_a_second_file() {
+        let d = std::env::temp_dir().join(format!("holy-poses-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("more.toml");
+        std::fs::write(&p, "[poses.nod]\n\"頭\" = [5, 0, 0]\n[poses.nod.face]\n\"笑い\" = 0.5\n").unwrap();
+        let more = read_poses(&p).unwrap();
+        assert_eq!((more["nod"].bones["頭"], more["nod"].face["笑い"]), ([5.0, 0.0, 0.0], 0.5));
+        std::fs::write(&p, "[poses.nod]\n\"頭\" = 5\n").unwrap();
+        assert!(read_poses(&p).is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

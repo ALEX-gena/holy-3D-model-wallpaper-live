@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
@@ -23,6 +23,7 @@ pub enum Event {
     Windows(Vec<(String, [f32; 4])>),
     Act(Act),
     Release,
+    Reload,
 }
 
 const SCRIPT: &str = include_str!("../kwin/focus.qml");
@@ -32,8 +33,9 @@ const NAME: &str = "org.holy.Wallpaper";
 const PATH: &str = "/org/holy/Wallpaper";
 
 // what the render loop lets others know
-#[derive(Default)]
 pub struct Shared {
+    // changes when the poses are read again
+    pub catalog: RwLock<Catalog>,
     // a pose is pinned in the settings app
     pub held: AtomicBool,
     pub acting: AtomicBool,
@@ -48,8 +50,25 @@ pub fn unix_now() -> u64 {
 
 struct Service {
     tx: Sender<Event>,
-    catalog: Catalog,
     shared: Arc<Shared>,
+}
+
+impl Shared {
+    pub fn new(catalog: Catalog) -> Self {
+        Shared {
+            catalog: RwLock::new(catalog),
+            held: AtomicBool::new(false),
+            acting: AtomicBool::new(false),
+            fullscreen: AtomicBool::new(false),
+            input: AtomicU64::new(unix_now()),
+        }
+    }
+}
+
+impl Service {
+    fn catalog(&self) -> Catalog {
+        self.shared.catalog.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 #[zbus::interface(name = "org.holy.Wallpaper")]
@@ -81,8 +100,13 @@ impl Service {
         let _ = self.tx.send(Event::Desktop { index: n(&index), from: n(&from), count: n(&count), name });
     }
 
+    // reads the poses again without a restart
+    fn reload(&self) {
+        let _ = self.tx.send(Event::Reload);
+    }
+
     fn act(&self, json: String) -> fdo::Result<()> {
-        let a = Act::parse(&json, &self.catalog).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let a = Act::parse(&json, &self.catalog()).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         if self.shared.held.load(Ordering::Relaxed) {
             return Err(fdo::Error::Failed("a pose is held in the settings".into()));
         }
@@ -105,16 +129,17 @@ impl Service {
         .to_string()
     }
 
-    fn catalog(&self) -> fdo::Result<String> {
-        serde_json::to_string(&self.catalog).map_err(|e| fdo::Error::Failed(e.to_string()))
+    #[zbus(name = "Catalog")]
+    fn names(&self) -> fdo::Result<String> {
+        serde_json::to_string(&self.catalog()).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 }
 
-pub fn spawn(tx: Sender<Event>, catalog: Catalog, shared: Arc<Shared>) -> Result<()> {
+pub fn spawn(tx: Sender<Event>, shared: Arc<Shared>) -> Result<()> {
     let conn = zbus::block_on(
         zbus::connection::Builder::session()
             .name(NAME)
-            .serve_at(PATH, Service { tx, catalog, shared })
+            .serve_at(PATH, Service { tx, shared })
             .build(),
     )?;
     if let Err(e) = zbus::block_on(load_script(&conn)) {

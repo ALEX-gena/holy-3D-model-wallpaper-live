@@ -79,6 +79,9 @@ struct App {
     gpu: Gpu,
     cfg: config::Config,
     anim: anim::Anim,
+    // what the poses are built on, for reading them again
+    bones: Vec<pmx::Bone>,
+    morphs: Vec<pmx::Morph>,
     head: glam::Vec3,
     desktop_until: Instant,
     watch: Option<settings::Watch>,
@@ -149,6 +152,10 @@ fn main() -> Result<()> {
         }
         Some("release") => {
             dbus::call("Release", None)?;
+            return Ok(());
+        }
+        Some("reload") => {
+            dbus::call("Reload", None)?;
             return Ok(());
         }
         Some("status") => {
@@ -229,8 +236,7 @@ fn main() -> Result<()> {
     let gpu = init_gpu(&conn, &surface, &model, model_path.parent().unwrap(), cfg.msaa, &cfg.toon)?;
 
     let catalog = act::Catalog::new(anim.pose_names(), &model.morphs);
-    let shared = Arc::new(dbus::Shared::default());
-    shared.input.store(dbus::unix_now(), Ordering::Relaxed);
+    let shared = Arc::new(dbus::Shared::new(catalog));
     let still_for = cfg.still_for.as_deref().map(guest::Watch::new);
     let mut app = App {
         registry: RegistryState::new(&globals),
@@ -260,6 +266,9 @@ fn main() -> Result<()> {
         desktop_until: Instant::now(),
         watch: settings::Watch::new(),
         head: model.bones.iter().find(|b| b.name == "頭").map(|b| glam::Vec3::from(b.pos)).unwrap_or_default(),
+        bones: model.bones,
+        // the vertices are on the GPU by now, only the names are still of use
+        morphs: model.morphs.into_iter().map(|m| pmx::Morph { name: m.name, kind: if matches!(m.kind, pmx::MorphKind::Other) { m.kind } else { pmx::MorphKind::Group(Vec::new()) } }).collect(),
         mats: Vec::new(),
         size: (0, 0),
         logical: (0, 0),
@@ -290,7 +299,7 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    dbus::spawn(tx, catalog, shared)?;
+    dbus::spawn(tx, shared)?;
 
     let handle = event_loop.handle();
     app.timer = Some((handle.clone(), schedule(&handle)?));
@@ -632,6 +641,7 @@ impl App {
             dbus::Event::Desktop { index, from, count, name } => self.desktop(index, from, count, &name),
             dbus::Event::Act(a) => self.act(a),
             dbus::Event::Release => self.end_act(),
+            dbus::Event::Reload => self.reload_poses(),
         }
     }
 
@@ -650,6 +660,29 @@ impl App {
         self.anim.act(&a, &self.pose_name);
         let look = a.look.is_some() || self.acting.as_ref().is_some_and(|s| s.look);
         self.acting = Some(Acting { until: Instant::now() + Duration::from_secs_f32(a.secs()), look });
+    }
+
+    fn reload_poses(&mut self) {
+        match config::Config::load() {
+            Ok(c) => self.cfg.poses = c.poses,
+            Err(e) => {
+                eprintln!("{e:#}");
+                return;
+            }
+        }
+        let cur = self.anim.current(Instant::now());
+        let mut anim = anim::Anim::new(&self.bones, &self.morphs, &self.cfg);
+        anim.fixed_cam = self.anim.fixed_cam;
+        anim.still = self.anim.still;
+        self.anim = anim;
+        if !self.anim.has_pose(&self.pose_name) {
+            self.pose_name = self.cfg.default.names().first().cloned().unwrap_or_default();
+        }
+        self.anim.go(&self.pose_name, &cur);
+        self.acting = None;
+        let names = self.anim.pose_names();
+        settings::write_poses(&names);
+        *self.shared.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = act::Catalog::new(names, &self.morphs);
     }
 
     // back to a pose that fits the window in front

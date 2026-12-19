@@ -15,6 +15,8 @@ default = ["idle", "relax", "happy", "shy", "tsundere", "surprised", "sleepy", "
 # "random" or "sequential", used when a rule lists several poses
 order = "random"
 base = "stand"
+# a file next to this one whose [poses.*] add to the ones here or take their place
+# poses_from = "more-poses.toml"
 special = ["loom", "skirt_shy", "low_shy", "peace_high", "high_shy", "high_wave"]
 special_chance = 0.12
 special_gap = 40
