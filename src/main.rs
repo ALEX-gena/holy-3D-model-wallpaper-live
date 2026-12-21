@@ -94,6 +94,7 @@ struct App {
     hold: String,
     shared: Arc<dbus::Shared>,
     acting: Option<Acting>,
+    slow: Option<(u32, Instant)>,
     guest: Option<guest::Watch>,
     still_for: Option<guest::Watch>,
     special_at: Instant,
@@ -253,6 +254,7 @@ fn main() -> Result<()> {
         hold: String::new(),
         shared: shared.clone(),
         acting: None,
+        slow: None,
         guest,
         still_for,
         special_at: Instant::now(),
@@ -646,7 +648,10 @@ impl App {
     }
 
     fn act(&mut self, a: act::Act) {
-        if !self.hold.is_empty() {
+        if let Some(fps) = a.fps {
+            self.slow = Some((fps, Instant::now() + Duration::from_secs_f32(a.secs())));
+        }
+        if a.only_fps() || !self.hold.is_empty() {
             return;
         }
         if let Some(name) = &a.pose {
@@ -1047,7 +1052,8 @@ impl App {
         };
         // input wakes only the slow resting rate; at the normal rate it would add frames on every cursor move
         self.asleep = resting;
-        wait
+        self.slow = self.slow.filter(|s| now < s.1);
+        self.slow.map_or(wait, |s| wait.max(Duration::from_secs_f32(1.0 / s.0 as f32)))
     }
 
     // true when opaque windows hide every part of the model's screen box

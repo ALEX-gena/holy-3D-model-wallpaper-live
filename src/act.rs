@@ -21,6 +21,8 @@ pub struct Act {
     // -1..1, positive to the right and downwards
     pub look: Option<[f32; 2]>,
     pub spin: bool,
+    // a ceiling on the frame rate for secs, whatever else is being shown meanwhile
+    pub fps: Option<u32>,
     // after this the wallpaper goes back to reacting to windows
     pub secs: Option<f32>,
 }
@@ -93,12 +95,19 @@ impl Act {
             limit(&mut c.yaw, -180.0, 180.0);
             limit(&mut c.pitch, -40.0, 40.0);
         }
+        a.fps = a.fps.map(|f| f.clamp(1, 60));
         limit(&mut a.secs, 1.0, MAX_SECS);
         Ok(a)
     }
 
     pub fn secs(&self) -> f32 {
         self.secs.unwrap_or(DEFAULT_SECS)
+    }
+
+    // an act that only slows her down must not stop her reacting to windows
+    pub fn only_fps(&self) -> bool {
+        let shows = self.pose.is_some() || self.face.is_some() || self.reaction.is_some() || self.shot.is_some();
+        self.fps.is_some() && !(shows || self.cam.is_some() || self.look.is_some() || self.spin)
     }
 }
 
@@ -138,6 +147,15 @@ mod tests {
         assert_eq!(a.cam.as_ref().unwrap().pitch, Some(-40.0));
         assert_eq!(a.secs(), MAX_SECS);
         assert_eq!(Act::parse(r#"{"spin":true}"#, &cat()).unwrap().secs(), DEFAULT_SECS);
+    }
+
+    #[test]
+    fn fps_alone_shows_nothing() {
+        let a = Act::parse(r#"{"fps":0,"secs":90}"#, &cat()).unwrap();
+        assert_eq!(a.fps, Some(1));
+        assert!(a.only_fps());
+        assert!(!Act::parse(r#"{"fps":8,"pose":"think"}"#, &cat()).unwrap().only_fps());
+        assert!(!Act::parse(r#"{"spin":true}"#, &cat()).unwrap().only_fps());
     }
 
     #[test]
